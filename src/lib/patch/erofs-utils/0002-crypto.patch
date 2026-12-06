@@ -1,0 +1,280 @@
+diff --git a/include/erofs/internal.h b/include/erofs/internal.h
+index c9c7873..cc2fbc9 100644
+--- a/include/erofs/internal.h
++++ b/include/erofs/internal.h
+@@ -158,6 +158,7 @@ struct erofs_sb_info {
+ 	struct erofs_buffer_head *bh_sb;
+ 	struct erofs_buffer_head *bh_devt;
+ 	bool useqpl;
++	bool use_crypto;	/* DEFLATE slot carries an "eamfc" crypto config */
+ 	bool sb_valid;
+ 	u32 metazone_startblk;
+ };
+diff --git a/include/erofs_fs.h b/include/erofs_fs.h
+index 5d12049..b5daf41 100644
+--- a/include/erofs_fs.h
++++ b/include/erofs_fs.h
+@@ -313,6 +313,8 @@ enum {
+ 	Z_EROFS_COMPRESSION_LZMA	= 1,
+ 	Z_EROFS_COMPRESSION_DEFLATE	= 2,
+ 	Z_EROFS_COMPRESSION_ZSTD	= 3,
++	/* Amlogic vendor slot (not in mainline); see struct z_erofs_crypto_cfgs */
++	Z_EROFS_COMPRESSION_CRYPTO	= 4,
+ 	Z_EROFS_COMPRESSION_MAX
+ };
+ #define Z_EROFS_ALL_COMPR_ALGS		((1 << Z_EROFS_COMPRESSION_MAX) - 1)
+@@ -346,6 +348,16 @@ struct z_erofs_zstd_cfgs {
+ 	u8 reserved[4];
+ } __packed;
+ 
++/* 14 bytes (+ length field = 16 bytes) */
++struct z_erofs_crypto_cfgs {
++	char crypto_name[8];	/* kernel crypto API name, not NUL-terminated if full */
++	__le16 max_distance;	/* log2 of the maximum match distance */
++	__le16 max_pclusterblks;
++	u8 reserved[4];
++} __packed;
++
++#define Z_EROFS_CRYPTO_MAX_DISTANCE_LOG2	17
++
+ #define Z_EROFS_ZSTD_MAX_DICT_SIZE      Z_EROFS_PCLUSTER_MAX_SIZE
+ 
+ /*
+diff --git a/lib/compress.c b/lib/compress.c
+index 9262afa..a98e4fd 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -2091,6 +2091,59 @@ int erofs_write_compress_dir(struct erofs_inode *inode, struct erofs_vfile *vf)
+ 	return 0;
+ }
+ 
++/*
++ * Return the crypto config name ("eamfc"/"crypto") if the compressor enabled
++ * for algorithm slot @id is one of the Amlogic crypto compressors.
++ */
++static const char *z_erofs_crypto_cfg_name(struct erofs_sb_info *sbi, int id)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(sbi->zmgr->ccfg); ++i) {
++		struct erofs_compress_cfg *ccfg = &sbi->zmgr->ccfg[i];
++
++		if (!ccfg->enable || ccfg->algorithmtype != id)
++			continue;
++		if (ccfg->handle.alg->c == &erofs_compressor_crypto)
++			return ccfg->handle.alg->name;
++	}
++	return NULL;
++}
++
++static int z_erofs_write_crypto_cfg(struct erofs_importer *im,
++				    struct erofs_buffer_head **bhp, int id)
++{
++	struct erofs_sb_info *sbi = im->sbi;
++	const char *name = z_erofs_crypto_cfg_name(sbi, id);
++	struct {
++		__le16 size;
++		struct z_erofs_crypto_cfgs crypto;
++	} __packed cfg = {
++		.size = cpu_to_le16(sizeof(struct z_erofs_crypto_cfgs)),
++		.crypto = {
++			.max_distance = cpu_to_le16(Z_EROFS_CRYPTO_MAX_DISTANCE_LOG2),
++			.max_pclusterblks = im->params->pclusterblks_max,
++		}
++	};
++	struct erofs_buffer_head *bh;
++	int ret;
++
++	if (!name)
++		name = "crypto";
++	memcpy(cfg.crypto.crypto_name, name,
++	       min_t(size_t, strlen(name), sizeof(cfg.crypto.crypto_name)));
++	bh = erofs_battach(*bhp, META, sizeof(cfg));
++	if (IS_ERR(bh)) {
++		DBG_BUGON(1);
++		return PTR_ERR(bh);
++	}
++	*bhp = bh;
++	erofs_mapbh(NULL, bh->block);
++	ret = erofs_dev_write(sbi, &cfg, erofs_btell(bh, false), sizeof(cfg));
++	bh->op = &erofs_drop_directly_bhops;
++	return ret;
++}
++
+ static int z_erofs_build_compr_cfgs(struct erofs_importer *im,
+ 				    u32 *max_dict_size)
+ {
+@@ -2146,7 +2199,12 @@ static int z_erofs_build_compr_cfgs(struct erofs_importer *im,
+ 		bh->op = &erofs_drop_directly_bhops;
+ 	}
+ #endif
+-	if (sbi->available_compr_algs & (1 << Z_EROFS_COMPRESSION_DEFLATE)) {
++	if ((sbi->available_compr_algs & (1 << Z_EROFS_COMPRESSION_DEFLATE)) &&
++	    z_erofs_crypto_cfg_name(sbi, Z_EROFS_COMPRESSION_DEFLATE)) {
++		ret = z_erofs_write_crypto_cfg(im, &bh, Z_EROFS_COMPRESSION_DEFLATE);
++		if (ret)
++			return ret;
++	} else if (sbi->available_compr_algs & (1 << Z_EROFS_COMPRESSION_DEFLATE)) {
+ 		struct {
+ 			__le16 size;
+ 			struct z_erofs_deflate_cfgs z;
+@@ -2193,6 +2251,12 @@ static int z_erofs_build_compr_cfgs(struct erofs_importer *im,
+ 		bh->op = &erofs_drop_directly_bhops;
+ 	}
+ #endif
++	if (sbi->available_compr_algs & (1 << Z_EROFS_COMPRESSION_CRYPTO)) {
++		ret = z_erofs_write_crypto_cfg(im, &bh,
++					       Z_EROFS_COMPRESSION_CRYPTO);
++		if (ret)
++			return ret;
++	}
+ 	return ret;
+ }
+ 
+diff --git a/lib/compressor.c b/lib/compressor.c
+index 7593b33..72fd6c2 100644
+--- a/lib/compressor.c
++++ b/lib/compressor.c
+@@ -45,6 +45,24 @@ static const struct erofs_algorithm erofs_algs[] = {
+ 		NULL,
+ #endif
+ 	  Z_EROFS_COMPRESSION_ZSTD, false },
++
++	/* Amlogic crypto slot (id 4): payload is Zstandard */
++	{ "crypto",
++#ifdef HAVE_LIBZSTD
++		&erofs_compressor_crypto,
++#else
++		NULL,
++#endif
++	  Z_EROFS_COMPRESSION_CRYPTO, false },
++
++	/* Amlogic variant that reuses the DEFLATE slot (id 2) with an "eamfc" config */
++	{ "eamfc",
++#ifdef HAVE_LIBZSTD
++		&erofs_compressor_crypto,
++#else
++		NULL,
++#endif
++	  Z_EROFS_COMPRESSION_DEFLATE, true },
+ };
+ 
+ int z_erofs_get_compress_algorithm_id(const struct erofs_compress *c)
+diff --git a/lib/compressor.h b/lib/compressor.h
+index 7b7ef37..e4eac0b 100644
+--- a/lib/compressor.h
++++ b/lib/compressor.h
+@@ -61,6 +61,7 @@ extern const struct erofs_compressor erofs_compressor_lzma;
+ extern const struct erofs_compressor erofs_compressor_deflate;
+ extern const struct erofs_compressor erofs_compressor_libdeflate;
+ extern const struct erofs_compressor erofs_compressor_libzstd;
++extern const struct erofs_compressor erofs_compressor_crypto;
+ 
+ int z_erofs_get_compress_algorithm_id(const struct erofs_compress *c);
+ int erofs_compress_destsize(const struct erofs_compress *c,
+diff --git a/lib/compressor_libzstd.c b/lib/compressor_libzstd.c
+index 06f16c2..2eaa91f 100644
+--- a/lib/compressor_libzstd.c
++++ b/lib/compressor_libzstd.c
+@@ -195,3 +195,43 @@ const struct erofs_compressor erofs_compressor_libzstd = {
+ 	.compress = libzstd_compress,
+ 	.compress_destsize = libzstd_compress_destsize,
+ };
++
++/*
++ * Amlogic "crypto"/"eamfc": the payload is a plain Zstandard frame, but the
++ * on-disk config advertises max_distance = 2^17, so the window is pinned to
++ * that value and the default level is the one used by the vendor images.
++ */
++#define EROFS_CRYPTO_DEFAULT_LEVEL	10
++
++static int erofs_compressor_crypto_setlevel(struct erofs_compress *c,
++					    int compression_level)
++{
++	if (compression_level < 0)
++		compression_level = EROFS_CRYPTO_DEFAULT_LEVEL;
++	return erofs_compressor_libzstd_setlevel(c, compression_level);
++}
++
++static int erofs_compressor_crypto_setdictsize(struct erofs_compress *c,
++					       u32 dict_size, u32 pclustersize_max)
++{
++	const u32 window = 1U << Z_EROFS_CRYPTO_MAX_DISTANCE_LOG2;
++
++	if (dict_size && dict_size != window) {
++		erofs_err("dict size must be %u for crypto/eamfc", window);
++		return -EINVAL;
++	}
++	c->dict_size = window;
++	return 0;
++}
++
++const struct erofs_compressor erofs_compressor_crypto = {
++	.default_level = EROFS_CRYPTO_DEFAULT_LEVEL,
++	.best_level = 22,
++	.max_dictsize = 1U << Z_EROFS_CRYPTO_MAX_DISTANCE_LOG2,
++	.init = compressor_libzstd_init,
++	.exit = compressor_libzstd_exit,
++	.setlevel = erofs_compressor_crypto_setlevel,
++	.setdictsize = erofs_compressor_crypto_setdictsize,
++	.compress = libzstd_compress,
++	.compress_destsize = libzstd_compress_destsize,
++};
+diff --git a/lib/decompress.c b/lib/decompress.c
+index de5ec97..ca416dc 100644
+--- a/lib/decompress.c
++++ b/lib/decompress.c
+@@ -576,11 +576,13 @@ int z_erofs_decompress(struct z_erofs_decompress_req *rq)
+ 			return 0;
+ #endif
+ #if defined(HAVE_ZLIB) || defined(HAVE_LIBDEFLATE)
+-	if (rq->alg == Z_EROFS_COMPRESSION_DEFLATE)
++	if (rq->alg == Z_EROFS_COMPRESSION_DEFLATE && !rq->sbi->use_crypto)
+ 		return z_erofs_decompress_deflate(rq);
+ #endif
+ #ifdef HAVE_LIBZSTD
+-	if (rq->alg == Z_EROFS_COMPRESSION_ZSTD)
++	if (rq->alg == Z_EROFS_COMPRESSION_ZSTD ||
++	    rq->alg == Z_EROFS_COMPRESSION_CRYPTO ||
++	    (rq->alg == Z_EROFS_COMPRESSION_DEFLATE && rq->sbi->use_crypto))
+ 		return z_erofs_decompress_zstd(rq);
+ #endif
+ 	return -EOPNOTSUPP;
+@@ -613,6 +615,17 @@ static int z_erofs_load_lz4_config(struct erofs_sb_info *sbi,
+ 	return 0;
+ }
+ 
++/* Amlogic crypto config: only the "eamfc"/"crypto" Zstandard payloads are known */
++static bool z_erofs_is_crypto_cfg(const void *data, int size)
++{
++	const struct z_erofs_crypto_cfgs *cc = data;
++
++	if (size < (int)sizeof(*cc))
++		return false;
++	return !strncmp(cc->crypto_name, "eamfc", sizeof(cc->crypto_name)) ||
++	       !strncmp(cc->crypto_name, "crypto", sizeof(cc->crypto_name));
++}
++
+ int z_erofs_parse_cfgs(struct erofs_sb_info *sbi, struct erofs_super_block *dsb)
+ {
+ 	unsigned int algs, alg;
+@@ -646,8 +659,17 @@ int z_erofs_parse_cfgs(struct erofs_sb_info *sbi, struct erofs_super_block *dsb)
+ 		ret = 0;
+ 		if (alg == Z_EROFS_COMPRESSION_LZ4)
+ 			ret = z_erofs_load_lz4_config(sbi, dsb, data, size);
+-		else if (alg == Z_EROFS_COMPRESSION_DEFLATE)
+-			ret = z_erofs_load_deflate_config(sbi, dsb, data, size);
++		else if (alg == Z_EROFS_COMPRESSION_DEFLATE) {
++			if (z_erofs_is_crypto_cfg(data, size))
++				sbi->use_crypto = true;
++			else
++				ret = z_erofs_load_deflate_config(sbi, dsb, data, size);
++		} else if (alg == Z_EROFS_COMPRESSION_CRYPTO) {
++			if (!z_erofs_is_crypto_cfg(data, size)) {
++				erofs_err("unsupported crypto config (size=%d)", size);
++				ret = -EOPNOTSUPP;
++			}
++		}
+ 		free(data);
+ 		if (ret)
+ 			break;
