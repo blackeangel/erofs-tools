@@ -173,14 +173,13 @@ index 7b7ef37..e4eac0b 100644
  int z_erofs_get_compress_algorithm_id(const struct erofs_compress *c);
  int erofs_compress_destsize(const struct erofs_compress *c,
 diff --git a/lib/compressor_libzstd.c b/lib/compressor_libzstd.c
-index 06f16c2..2eaa91f 100644
+index 06f16c2..0e11be5 100644
 --- a/lib/compressor_libzstd.c
 +++ b/lib/compressor_libzstd.c
-@@ -195,3 +195,43 @@ const struct erofs_compressor erofs_compressor_libzstd = {
- 	.compress = libzstd_compress,
- 	.compress_destsize = libzstd_compress_destsize,
- };
-+
+@@ -184,6 +184,46 @@ out_err:
+ 	return err;
+ }
+ 
 +/*
 + * Amlogic "crypto"/"eamfc": the payload is a plain Zstandard frame, but the
 + * on-disk config advertises max_distance = 2^17, so the window is pinned to
@@ -220,6 +219,10 @@ index 06f16c2..2eaa91f 100644
 +	.compress = libzstd_compress,
 +	.compress_destsize = libzstd_compress_destsize,
 +};
++
+ const struct erofs_compressor erofs_compressor_libzstd = {
+ 	.default_level = ZSTD_CLEVEL_DEFAULT,
+ 	.best_level = 22,
 diff --git a/lib/decompress.c b/lib/decompress.c
 index de5ec97..ca416dc 100644
 --- a/lib/decompress.c
