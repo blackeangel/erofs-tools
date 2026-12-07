@@ -1,12 +1,27 @@
+diff --git a/dump/main.c b/dump/main.c
+index 9eebcb8..86568cd 100644
+--- a/dump/main.c
++++ b/dump/main.c
+@@ -645,7 +645,8 @@ static void erofsdump_print_supported_compressors(FILE *f, unsigned int mask)
+ 			continue;
+ 		if (comma)
+ 			fputs(", ", f);
+-		fputs(s, f);
++		/* the DEFLATE slot may carry the Amlogic "eamfc" payload */
++		fputs(g_sbi.use_crypto && !strcmp(s, "deflate") ? "eamfc" : s, f);
+ 		comma = true;
+ 	}
+ 	fputc('\n', f);
 diff --git a/include/erofs/internal.h b/include/erofs/internal.h
-index c9c7873..cc2fbc9 100644
+index c9c7873..ea49449 100644
 --- a/include/erofs/internal.h
 +++ b/include/erofs/internal.h
-@@ -158,6 +158,7 @@ struct erofs_sb_info {
+@@ -158,6 +158,8 @@ struct erofs_sb_info {
  	struct erofs_buffer_head *bh_sb;
  	struct erofs_buffer_head *bh_devt;
  	bool useqpl;
 +	bool use_crypto;	/* DEFLATE slot carries an "eamfc" crypto config */
++	u16 crypto_pclusterblks;	/* max_pclusterblks of the crypto config */
  	bool sb_valid;
  	u32 metazone_startblk;
  };
@@ -173,19 +188,29 @@ index 7b7ef37..e4eac0b 100644
  int z_erofs_get_compress_algorithm_id(const struct erofs_compress *c);
  int erofs_compress_destsize(const struct erofs_compress *c,
 diff --git a/lib/compressor_libzstd.c b/lib/compressor_libzstd.c
-index 06f16c2..0e11be5 100644
+index 06f16c2..2516a28 100644
 --- a/lib/compressor_libzstd.c
 +++ b/lib/compressor_libzstd.c
-@@ -184,6 +184,46 @@ out_err:
+@@ -184,6 +184,169 @@ out_err:
  	return err;
  }
  
 +/*
-+ * Amlogic "crypto"/"eamfc": the payload is a plain Zstandard frame, but the
-+ * on-disk config advertises max_distance = 2^17, so the window is pinned to
-+ * that value and the default level is the one used by the vendor images.
++ * Amlogic "crypto" / "eamfc".
++ *
++ * The payload is a plain Zstandard frame.  The parameters below were derived
++ * from a real vendor image and are what the device-side decoder gets to see:
++ *  - level 10, windowLog = 12 (4 KiB window), content size recorded in the
++ *    frame header, no checksum, no dictionary ID;
++ *  - every extent covers a whole number of blocks, except when it reaches the
++ *    end of the input, and at most 64 KiB of source data;
++ *  - the compressed data has to fit into the pcluster.
++ * Keep to them: unlike generic zstd, the hardware path may not cope with larger
++ * windows or frame content sizes.
 + */
 +#define EROFS_CRYPTO_DEFAULT_LEVEL	10
++#define EROFS_CRYPTO_WINDOW_LOG		12
++#define EROFS_CRYPTO_MAX_EXTENT		65536U
 +
 +static int erofs_compressor_crypto_setlevel(struct erofs_compress *c,
 +					    int compression_level)
@@ -198,7 +223,7 @@ index 06f16c2..0e11be5 100644
 +static int erofs_compressor_crypto_setdictsize(struct erofs_compress *c,
 +					       u32 dict_size, u32 pclustersize_max)
 +{
-+	const u32 window = 1U << Z_EROFS_CRYPTO_MAX_DISTANCE_LOG2;
++	const u32 window = 1U << EROFS_CRYPTO_WINDOW_LOG;
 +
 +	if (dict_size && dict_size != window) {
 +		erofs_err("dict size must be %u for crypto/eamfc", window);
@@ -208,23 +233,136 @@ index 06f16c2..0e11be5 100644
 +	return 0;
 +}
 +
++static int erofs_compressor_crypto_init(struct erofs_compress *c)
++{
++	struct erofs_libzstd_context *ctx;
++	size_t errcode;
++	int err;
++
++	err = compressor_libzstd_init(c);
++	if (err)
++		return err;
++
++	ctx = c->private_data;
++	errcode = ZSTD_CCtx_setParameter(ctx->cctx, ZSTD_c_contentSizeFlag, 1);
++	if (!ZSTD_isError(errcode))
++		errcode = ZSTD_CCtx_setParameter(ctx->cctx, ZSTD_c_checksumFlag, 0);
++	if (!ZSTD_isError(errcode))
++		errcode = ZSTD_CCtx_setParameter(ctx->cctx, ZSTD_c_dictIDFlag, 0);
++	if (ZSTD_isError(errcode)) {
++		erofs_err("failed to set frame parameters: %s",
++			  ZSTD_getErrorName(errcode));
++		compressor_libzstd_exit(c);
++		return -EINVAL;
++	}
++	return 0;
++}
++
++/* returns 1 if @m bytes fit into @dstsize (result kept in fitblk buffer) */
++static int crypto_try_fit(struct erofs_libzstd_context *ctx, const void *src,
++			  size_t m, unsigned int dstsize, size_t *csize)
++{
++	size_t ret = ZSTD_compress2(ctx->cctx, ctx->fitblk_buffer,
++				    dstsize + 32, src, m);
++
++	if (ZSTD_isError(ret)) {
++		if (ZSTD_getErrorCode(ret) == ZSTD_error_dstSize_tooSmall)
++			return 0;
++		erofs_err("Zstd compress failed: %s", ZSTD_getErrorName(ret));
++		return -EFAULT;
++	}
++	*csize = ret;
++	return ret > 0 && ret <= dstsize;
++}
++
++/* no real gain once the compressed data is rounded up to whole blocks */
++static bool crypto_no_gain(const struct erofs_compress *c, size_t csize,
++			   unsigned int len, unsigned int blksz)
++{
++	return (size_t)round_up(csize, blksz) * c->compress_threshold / 100 >= len;
++}
++
++static int erofs_crypto_compress_destsize(const struct erofs_compress *c,
++					  const void *src, unsigned int *srcsize,
++					  void *dst, unsigned int dstsize)
++{
++	struct erofs_libzstd_context *ctx = c->private_data;
++	const unsigned int blksz = 1U << c->sbi->blkszbits;
++	unsigned int n = min_t(unsigned int, *srcsize, EROFS_CRYPTO_MAX_EXTENT);
++	unsigned int lo = 0, hi, best = 0;
++	size_t csize = 0, best_csize = 0;
++	int ret;
++
++	if (dstsize + 32 > ctx->fitblk_bufsiz) {
++		u8 *buf = realloc(ctx->fitblk_buffer, dstsize + 32);
++
++		if (!buf)
++			return -ENOMEM;
++		ctx->fitblk_bufsiz = dstsize + 32;
++		ctx->fitblk_buffer = buf;
++	}
++
++	/* try the whole (capped) input first, even if it isn't block-aligned */
++	ret = crypto_try_fit(ctx, src, n, dstsize, &csize);
++	if (ret < 0)
++		return ret;
++	if (ret) {
++		if (n > blksz && crypto_no_gain(c, csize, n, blksz))
++			goto nogain;
++		memcpy(dst, ctx->fitblk_buffer, csize);
++		*srcsize = n;
++		return csize;
++	}
++
++	/* otherwise, the largest block-aligned prefix which fits */
++	hi = (n % blksz) ? n / blksz : n / blksz - 1;
++	while (lo < hi) {
++		unsigned int mid = (lo + hi + 1) / 2;
++
++		ret = crypto_try_fit(ctx, src, (size_t)mid * blksz, dstsize,
++				     &csize);
++		if (ret < 0)
++			return ret;
++		if (ret) {
++			lo = mid;
++			best = mid;
++			best_csize = csize;
++			memcpy(dst, ctx->fitblk_buffer, csize);
++		} else {
++			hi = mid - 1;
++		}
++	}
++	if (best > 1 && !crypto_no_gain(c, best_csize, best * blksz, blksz)) {
++		*srcsize = best * blksz;
++		return best_csize;
++	}
++nogain:
++	/*
++	 * Nothing worth compressing here: like the vendor tool, hand a single
++	 * block back to be stored as is, and retry with the data that follows.
++	 */
++	*srcsize = blksz;
++	return -ENOSPC;
++}
++
 +const struct erofs_compressor erofs_compressor_crypto = {
 +	.default_level = EROFS_CRYPTO_DEFAULT_LEVEL,
 +	.best_level = 22,
-+	.max_dictsize = 1U << Z_EROFS_CRYPTO_MAX_DISTANCE_LOG2,
-+	.init = compressor_libzstd_init,
++	.default_dictsize = 1U << EROFS_CRYPTO_WINDOW_LOG,
++	.max_dictsize = 1U << EROFS_CRYPTO_WINDOW_LOG,
++	.init = erofs_compressor_crypto_init,
 +	.exit = compressor_libzstd_exit,
 +	.setlevel = erofs_compressor_crypto_setlevel,
 +	.setdictsize = erofs_compressor_crypto_setdictsize,
 +	.compress = libzstd_compress,
-+	.compress_destsize = libzstd_compress_destsize,
++	.compress_destsize = erofs_crypto_compress_destsize,
 +};
 +
  const struct erofs_compressor erofs_compressor_libzstd = {
  	.default_level = ZSTD_CLEVEL_DEFAULT,
  	.best_level = 22,
 diff --git a/lib/decompress.c b/lib/decompress.c
-index de5ec97..ca416dc 100644
+index de5ec97..88cc3d6 100644
 --- a/lib/decompress.c
 +++ b/lib/decompress.c
 @@ -576,11 +576,13 @@ int z_erofs_decompress(struct z_erofs_decompress_req *rq)
@@ -261,21 +399,26 @@ index de5ec97..ca416dc 100644
  int z_erofs_parse_cfgs(struct erofs_sb_info *sbi, struct erofs_super_block *dsb)
  {
  	unsigned int algs, alg;
-@@ -646,8 +659,17 @@ int z_erofs_parse_cfgs(struct erofs_sb_info *sbi, struct erofs_super_block *dsb)
+@@ -646,8 +659,22 @@ int z_erofs_parse_cfgs(struct erofs_sb_info *sbi, struct erofs_super_block *dsb)
  		ret = 0;
  		if (alg == Z_EROFS_COMPRESSION_LZ4)
  			ret = z_erofs_load_lz4_config(sbi, dsb, data, size);
 -		else if (alg == Z_EROFS_COMPRESSION_DEFLATE)
 -			ret = z_erofs_load_deflate_config(sbi, dsb, data, size);
 +		else if (alg == Z_EROFS_COMPRESSION_DEFLATE) {
-+			if (z_erofs_is_crypto_cfg(data, size))
++			if (z_erofs_is_crypto_cfg(data, size)) {
 +				sbi->use_crypto = true;
-+			else
++				sbi->crypto_pclusterblks = le16_to_cpu(
++					((const struct z_erofs_crypto_cfgs *)data)->max_pclusterblks);
++			} else
 +				ret = z_erofs_load_deflate_config(sbi, dsb, data, size);
 +		} else if (alg == Z_EROFS_COMPRESSION_CRYPTO) {
 +			if (!z_erofs_is_crypto_cfg(data, size)) {
 +				erofs_err("unsupported crypto config (size=%d)", size);
 +				ret = -EOPNOTSUPP;
++			} else {
++				sbi->crypto_pclusterblks = le16_to_cpu(
++					((const struct z_erofs_crypto_cfgs *)data)->max_pclusterblks);
 +			}
 +		}
  		free(data);

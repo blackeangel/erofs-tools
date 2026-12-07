@@ -37,6 +37,12 @@ namespace skkk::erofs {
 
 			bool isXattrInodeDigest() const;
 
+			/**
+			 * Compressor part of the mkfs.erofs command line which matches this image,
+			 * e.g. "-zlz4hc " or "-zeamfc -C 16384 ".
+			 */
+			std::string getMkfsCompressOptions() const;
+
 			virtual bool initVerifyXattrDigests();
 
 			virtual bool initErofsFile();

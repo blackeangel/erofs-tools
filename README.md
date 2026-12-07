@@ -45,9 +45,19 @@ usage: [options]
 $ extract.erofs -V
   erofs-utils:            x.x.x-gxxxxxxxx
   extract.erofs:          x.x.x-000000000
-  Available compressors:  lz4, lz4hc, lzma, deflate, zstd
+  Available compressors:  lz4, lz4hc, lzma, deflate, zstd, crypto, eamfc
   extract author:         skkk
 ```
+
+**Amlogic crypto / eamfc images**
+
+Images that use the Amlogic `crypto` compression (EROFS compression id 4, or an `eamfc`
+config stored in the DEFLATE slot) can be extracted (`extract.erofs`, `fsck.erofs`),
+inspected (`dump.erofs`) and repacked (`mkfs.erofs -zeamfc` / `-zcrypto`). The payload is
+Zstandard; the encoder reproduces the parameters seen in real vendor images (level 10,
+4 KiB window, source extents of at most 64 KiB, data right-aligned in the physical cluster).
+`extract.erofs` writes the matching `-z<alg> -C <pcluster size>` options into the
+mkfs_option file, e.g. `-zeamfc -C 16384`.
 
 **Contributors**
 - Thanks to [lateautumn233](https://github.com/lateautumn233) for the [erofs-utils](https://github.com/lateautumn233/erofs-utils) compilation method.

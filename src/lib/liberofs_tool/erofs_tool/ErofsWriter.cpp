@@ -113,20 +113,18 @@ namespace skkk::erofs {
 					std::string timeStr = ctime(&time);
 					const std::string uuid = erofsInfo->getUuid();
 					strTrim(timeStr);
-					bool isBigPcluster = erofsInfo->isFeatureIncompat(EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER);
 					mkfsOptionFile << std::format("Filesystem created:    {}\n", timeStr);
 					mkfsOptionFile << std::format("Filesystem UUID:       {}\n", uuid);
 					// @formatter:off
 					mkfsOptionFile << std::format("mkfs.erofs options:    "
-						"-zlz4hc " // default: lz4hc
-						"{}"
+						"{}" // compressor: -z<alg> [-C <pcluster size>]
 					 	"-T {} -U {} "
 					 	"{}"
 					 	"--fs-config-file={} "
 					 	"--file-contexts={} "
 					 	"{} " // output image file
 					 	"{}\n", // input dir
-					 	isBigPcluster ? "-C 16384 " : "", // default 16K
+					 	erofsInfo->getMkfsCompressOptions(),
 					 	time, uuid,
 					 	erofsInfo->isXattrInodeDigest() ? "--xattr-inode-digest " : "",
 					 	fsConfigPath, selinuxLabelsPath,

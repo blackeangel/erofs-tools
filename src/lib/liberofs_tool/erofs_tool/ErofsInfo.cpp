@@ -1,3 +1,5 @@
+#include <format>
+#include <iterator>
 #include <erofs/internal.h>
 #include <erofs/xattr.h>
 
@@ -48,6 +50,37 @@ namespace skkk::erofs {
 
 	bool ErofsInfo::isXattrInodeDigest() const {
 		return xattrInodeDigest;
+	}
+
+	std::string ErofsInfo::getMkfsCompressOptions() const {
+		// compression algorithm ids as stored in the superblock, in id order
+		static constexpr const char *algNames[] = {"lz4hc", "lzma", "deflate", "zstd", "crypto"};
+		static_assert(std::size(algNames) == Z_EROFS_COMPRESSION_MAX);
+
+		std::string algs;
+		const unsigned int mask = isFeatureIncompat(EROFS_FEATURE_INCOMPAT_COMPR_CFGS)
+			                          ? erofsSbi.available_compr_algs
+			                          : 1U << Z_EROFS_COMPRESSION_LZ4;
+		for (unsigned int id = 0; id < std::size(algNames); ++id) {
+			if (!(mask & (1U << id))) continue;
+			if (!algs.empty()) algs += ':';
+			// the DEFLATE slot may carry the Amlogic "eamfc" payload
+			algs += (id == Z_EROFS_COMPRESSION_DEFLATE && erofsSbi.use_crypto) ? "eamfc" : algNames[id];
+		}
+		// no (known) algorithm recorded: keep the historical default
+		if (algs.empty()) algs = "lz4hc";
+
+		std::string options = "-z" + algs + " ";
+		if (isFeatureIncompat(EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER)) {
+			unsigned int pclusterBlks = 4; // default 16K
+			if (erofsSbi.use_crypto || (mask & (1U << Z_EROFS_COMPRESSION_CRYPTO))) {
+				if (erofsSbi.crypto_pclusterblks) pclusterBlks = erofsSbi.crypto_pclusterblks;
+			} else if ((mask & (1U << Z_EROFS_COMPRESSION_LZ4)) && erofsSbi.lz4.max_pclusterblks) {
+				pclusterBlks = erofsSbi.lz4.max_pclusterblks;
+			}
+			options += std::format("-C {} ", pclusterBlks * erofs_blksiz(&erofsSbi));
+		}
+		return options;
 	}
 
 	void uuid_unparse_lower(const unsigned char *buf, std::string &uuid) {
