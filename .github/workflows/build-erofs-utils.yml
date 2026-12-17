@@ -139,6 +139,9 @@ jobs:
           chmod a+x build.sh
           ./build.sh Linux
 
+      - name: Test setuid, setgid and sticky bits (Linux x86_64 build)
+        run: sh tests/special-bits.sh target/Linux_x86_64/erofs-tools-v*/
+
       - name: Prepare artifact
         if: success()
         id: Artifact

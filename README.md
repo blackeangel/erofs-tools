@@ -12,6 +12,7 @@
 - mkfs_option
 
 **fs_config:** ```/bin/cnd 1000 1000 0755 capabilities=0x1000001400```  
+The mode is four octal digits; the first one holds setuid (4), setgid (2) and sticky (1), e.g. ```/tmp 0 0 1777``` or ```/bin/su 0 2000 4755```.  
 **files_context:** ```/bin/hw/android\.hardware\.bluetooth@1\.0-service-qti u:object_r:hal_bluetooth_default_exec:s0```  
 **mkfs_option:**
 ```
@@ -76,6 +77,13 @@ The zstd level is not stored in the image. The default is 14, the lowest level w
 did not give a larger image than the original on any image checked. `-zeamfc,level=10`
 follows the images that were built with level 10 closely (most frames are byte for byte
 identical); other levels are accepted as well (`level=` 1..22).
+
+**Tests**
+
+`tests/special-bits.sh TOOLS_DIR` packs a tree with 4755, 2755, 6755, 2775 and 1777
+entries, unpacks it with `extract.erofs`, checks the modes in fs_config and packs the
+unpacked tree again. `TOOLS_DIR` is a folder with `mkfs.erofs` and `extract.erofs`;
+CI runs it on the Linux x86_64 build.
 
 **Contributors**
 - Thanks to [lateautumn233](https://github.com/lateautumn233) for the [erofs-utils](https://github.com/lateautumn233/erofs-utils) compilation method.
