@@ -98,7 +98,7 @@ namespace skkk::erofs {
 						                                   otherPath,
 						                                   node.getUid(),
 						                                   node.getGid(),
-						                                   node.getMode() & 0777);
+						                                   node.getMode() & 07777);
 						std::string selinuxLabel = otherPath + " " + node.getSelinuxLabel();
 						handleSpecialSymbols(selinuxLabel);
 						fsConfigFile << fsConfig << "\n";

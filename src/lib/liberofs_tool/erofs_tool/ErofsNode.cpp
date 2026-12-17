@@ -16,11 +16,13 @@ namespace skkk::erofs {
 		this->inode.sbi = inode.sbi;
 		this->inode.nid = inode.nid;
 		erofs_read_inode_from_disk(&this->inode);
+		// 07777: the permission bits plus setuid, setgid and sticky. With 0777 a 4755 file came out
+		// as 0755 in fs_config and the repacked image lost the setuid bit.
 		this->fsConfig = std::format("{} {} {} {:04o}",
 		                             path,
 		                             this->inode.i_uid,
 		                             this->inode.i_gid,
-		                             this->inode.i_mode & 0777);
+		                             this->inode.i_mode & 07777);
 	}
 
 	const std::string &ErofsNode::getPath() const {
