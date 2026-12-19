@@ -16,12 +16,20 @@ on:
 jobs:
   release:
     needs: [ Build-android, Build-linux, Build-macOS, Build-windows ]
+    # The macOS build is optional: GitHub sometimes has no free macOS runner and cancels the job after
+    # a quarter of an hour. The release goes out when Android, Linux and Windows built. A macOS build
+    # that finished is in it, and when there is none the job says so in a warning.
+    if: ${{ !cancelled() && needs.Build-android.result == 'success' && needs.Build-linux.result == 'success' && needs.Build-windows.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v7
         if: github.event.inputs.release == 'true' && github.event.inputs.release != 'false' && !cancelled()
+
+      - name: Warn when there is no macOS build
+        if: github.event.inputs.release == 'true' && github.event.inputs.release != 'false' && !cancelled()
+        run: ls -d ./*Darwin* > /dev/null 2>&1 || echo "::warning::There is no macOS build in this release, the Build-macOS job did not finish"
 
       - name: Version
         if: github.event.inputs.release == 'true' && github.event.inputs.release != 'false' && !cancelled()
@@ -187,6 +195,8 @@ jobs:
           path: '${{ steps.Artifact.outputs.linuxLoongarch64Dir }}/${{ steps.Artifact.outputs.linuxLoongarch64Name }}/*'
 
   Build-macOS:
+    # Optional for the release (see the release job): the runner may not come and the job is cancelled then.
+    continue-on-error: true
     runs-on: macos-latest
     env:
       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
